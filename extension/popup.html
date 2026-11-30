@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Miora 账号助手</title>
+  <link rel="stylesheet" href="popup.css">
+  <script type="module" src="popup.mjs"></script>
+</head>
+<body>
+<main>
+  <header class="masthead">
+    <img src="icons/icon-48.png" alt="" width="36" height="36">
+    <div class="brand">
+      <p class="eyebrow">MIORA.DESIGN</p>
+      <h1>账号助手</h1>
+    </div>
+    <span class="context" id="context">正在识别窗口</span>
+  </header>
+
+  <section class="library" aria-labelledby="accounts-title">
+    <div class="section-bar">
+      <div class="section-heading">
+        <h2 id="accounts-title">账号列表</h2>
+        <span class="count" id="account-count" aria-live="polite">0</span>
+      </div>
+      <button class="primary" id="import-open" type="button">＋ 批量导入</button>
+    </div>
+    <label class="search" for="search">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.5 15.5 4.1 4.1" stroke-linecap="round"/></svg>
+      <input type="search" id="search" aria-label="搜索邮箱或标签" placeholder="搜索邮箱或标签" autocomplete="off" maxlength="254">
+    </label>
+    <div class="account-area">
+      <ul class="accounts" id="accounts" aria-label="已导入的邮箱" hidden></ul>
+      <div class="empty" id="empty">
+        <span class="empty-icon" aria-hidden="true">@</span>
+        <p id="empty-title">正在读取账号…</p>
+        <p id="empty-detail"></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="next" aria-labelledby="next-title">
+    <h2 id="next-title">通过 Miora 官方页面登录</h2>
+    <p id="selected">选中邮箱后，可一键复制并打开官网。</p>
+    <div class="actions">
+      <button class="secondary" id="copy" type="button" disabled>复制邮箱</button>
+      <button class="primary" id="login" type="button">打开官网登录 ↗</button>
+    </div>
+  </section>
+  <p class="status" id="status" role="status"></p>
+  <details class="help">
+    <summary>如何隔离多个账号？</summary>
+    <p>为每个账号新建一个 Chrome 个人资料，再分别到 Miora 登录。同一个人资料下的无痕窗口共享一次无痕会话；要开始新的无痕会话，请先关闭该资料下所有无痕窗口。</p>
+    <p>选择邮箱不会修改现有登录。此扩展只在本地保存邮箱和标签，普通与无痕窗口共享这份列表。</p>
+  </details>
+</main>
+
+<dialog id="import-dialog" aria-labelledby="import-title" aria-describedby="import-description">
+  <form id="import-form">
+    <div class="section-bar">
+      <h2 id="import-title">批量导入</h2>
+      <button class="icon-button" id="import-close" type="button" aria-label="取消导入">×</button>
+    </div>
+    <p id="import-description">支持每行一个邮箱，或包含 email / nickname 和 tags 的 JSON。单次最多 1000 条、约 52 万字符。请勿粘贴密码或登录凭证。</p>
+    <label class="field-label" for="import-text">邮箱或 JSON</label>
+    <textarea id="import-text" rows="6" spellcheck="false" autocomplete="off" placeholder="first@example.com&#10;second@example.com" required></textarea>
+    <p class="form-error" id="import-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button class="secondary" id="import-cancel" type="button">取消</button>
+      <button class="primary" id="import-submit" type="submit">保存到本地</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-description">
+  <form id="remove-form">
+    <h2 id="remove-title">移除邮箱？</h2>
+    <p id="remove-description"></p>
+    <p>这只会移除扩展里的记录，不会退出或删除 Miora 账号。</p>
+    <p class="form-error" id="remove-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button class="secondary" id="remove-cancel" type="button" autofocus>取消</button>
+      <button class="danger" id="remove-submit" type="submit">移除</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>
