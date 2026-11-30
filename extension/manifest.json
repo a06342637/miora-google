@@ -1,10 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Miora 账号助手",
-  "version": "1.1.4",
-  "description": "本地管理 Miora 邮箱列表，在当前 Chrome 会话打开官方登录页。",
+  "version": "2.0.1",
+  "description": "本地批量导入 Miora 登录令牌，一键清理本站 Cookie 并切换账号（支持无痕窗口）。",
   "incognito": "spanning",
-  "permissions": ["storage"],
+  "permissions": ["storage", "cookies", "tabs", "scripting"],
+  "host_permissions": ["https://miora.design/*", "https://*.miora.design/*"],
+  "background": {
+    "service_worker": "background.mjs",
+    "type": "module"
+  },
   "action": {
     "default_title": "Miora 账号助手",
     "default_popup": "popup.html",

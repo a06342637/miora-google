@@ -1,6 +1,6 @@
 # Miora 账号助手
 
-用于管理 Miora 邮箱列表的 Chrome Manifest V3 扩展。可以批量导入、按邮箱或标签搜索，选中邮箱后可一键复制并在当前普通或无痕窗口打开 Miora 官方登录页；再次点击已选邮箱可取消选择、单独打开官网。**选中邮箱不会退出或替换网站当前登录账号。**
+用于管理 Miora 账号的 Chrome Manifest V3 扩展：批量导入账号（邮箱 + 登录令牌）、搜索、一键切换。切换时会**先清空 `miora.design` 的全部 Cookie 和本地登录状态，再写入所选账号的令牌并刷新页面**，因此可以在同一个窗口里连续切换不同账号；普通窗口和无痕窗口都支持。
 
 ## 安装
 
@@ -8,24 +8,60 @@
 2. 点击「加载已解压的扩展程序」，选择项目下的 `extension` 文件夹（里面直接有 `manifest.json`）。如果使用 `dist` 里的 ZIP，先解压再加载解压后的文件夹。
 3. 要在无痕窗口使用：回到 `chrome://extensions/` → 找到「Miora 账号助手」→「详细信息」→ 打开「允许在无痕模式下运行」。然后打开无痕窗口，从工具栏的扩展菜单打开它。
 
+> 注意：请用「加载已解压的扩展程序」的方式安装。新版 Chrome 通过 `--load-extension` 命令行参数加载的扩展在打开「允许在无痕模式下运行」时会被自动停用。
+
 ## 批量导入
 
-可以每行输入一个邮箱，例如 `first@example.com`、`second@example.com`。也支持单条 JSON、JSON 数组，或 `{ "accounts": [...] }`。每批最多 1000 条、524,288 个 UTF-16 代码单元；超过上限时不会保存该批次，请分批导入。若 `email` 缺失或为空，可使用邮箱格式的 `nickname`；带有非 Miora `provider` 的记录或批次不会导入。
+支持这几种写法，可混合导入：
 
-```json
-[
-  { "provider": "miora", "nickname": "[first@example.com](mailto:first@example.com)", "tags": ["工作"] },
-  { "email": "second@example.com", "tags": ["个人"] }
-]
+```text
+first@example.com                 ← 纯邮箱（只能复制邮箱 / 打开官网，无法自动切换）
 ```
 
-仅保存邮箱和标签；邮箱按大小写不敏感规则去重，重复记录合并标签。请不要粘贴密码、Cookie 或登录令牌。扩展不读取或修改 Miora 网站数据，不将邮箱添加到跳转 URL，不同步到服务器。Chrome 的同一个人资料中，普通窗口和无痕窗口共享扩展保存的邮箱列表；无痕窗口关闭后列表仍保留，可在扩展中逐条移除。
+```json
+{
+  "provider": "miora",
+  "nickname": "richard.martin@mexta.top",
+  "tags": ["DE注册", "2026-11-29"],
+  "credential": { "access_token": "eyJ0eXAi....", "uid": "752959194138040", "expires_at": 1797319128 }
+}
+```
 
-## 如何完全分开两个账号
+- JSON 数组 `[{...}, {...}]`、`{"accounts":[...]}`、或多行 JSON（每行一条）同样支持。
+- `credential.access_token` 必须是 `header.payload.signature` 形式的 JWT，否则该条按「纯邮箱」导入（`跳过` 计数不会增加，但会失去切换能力）。
+- `uid` 缺省时从令牌 `sub` 读取，`expires_at` 缺省时从令牌 `exp` 读取，邮箱缺省时尝试从 `nickname` 或令牌 `email` 读取。
+- 每批最多 1000 条、2,097,152 个 UTF-16 代码单元；按邮箱去重（不区分大小写），重复导入同一令牌不计数，换新令牌算「更新」。
 
-为每个邮箱创建独立的 Chrome 个人资料，在各资料里分别到 Miora 官方页面登录。此后用 Chrome 右上角的个人资料菜单切换，即可回到各自的会话。要在另一个资料使用本扩展，也需在该资料安装。不要把同一资料下的两个无痕窗口当作两套独立会话：在关闭所有无痕窗口之前，它们共享同一次无痕会话。
+完整的安装、导入格式与切换说明见 [docs/使用说明.md](docs/使用说明.md)。
 
-如果页面默认显示「注册」，请先点「登录」，再粘贴邮箱。如果账号已在当前 Chrome 资料登录并打算换账号，请在 Miora 页面使用官方退出和登录流程。扩展不会访问、生成、保存或重放网页登录凭证。
+## 切换账号到底做了什么
+
+Miora 前端把登录态放在这些位置（扩展按同样的方式写入，效果等同于一次正常登录）：
+
+| 位置 | 键 | 说明 |
+| --- | --- | --- |
+| `localStorage` | `authToken` | JWT，请求时作为 `Authorization: Bearer` 发送 |
+| `localStorage` | `refreshToken` | 有则写入 |
+| `Cookie` | `authToken` | `secure; SameSite=Lax; path=/` |
+| `localStorage` | `user` / `team` / `org` / `__user_id` / `__user_traits` | 账号缓存，切换前清空 |
+| `sessionStorage` | `miora_active_subject` | 团队上下文，切换前清空 |
+
+一次「切换账号」的顺序（在后台 service worker 里执行，弹窗被关掉也会做完）：
+
+1. 找到当前窗口对应的 Cookie 存储（普通窗口 / 无痕窗口各自独立）；
+2. 在该窗口找一个 `miora.design` 标签页（没有就在后台新建），清空上表里的旧登录缓存并写入新令牌 —— 这一步先做，失败即中止，旧会话不受影响；
+3. 删除 `miora.design` 及其子域在该存储里的**全部 Cookie**；
+4. 写回新账号的 `authToken` Cookie；
+5. 刷新到 `https://miora.design/` 完成登录态接管。
+
+「仅清理本站 Cookie（退出登录）」只清 Cookie 与本地登录缓存，用于把当前窗口恢复成未登录状态。
+
+## 说明与风险
+
+- 令牌以明文保存在 `chrome.storage.local`（仅本机当前 Chrome 个人资料），不会同步到任何服务器。请勿把导出的账号文件或令牌提交到代码仓库。
+- 令牌有有效期，列表里会显示「令牌剩余 N 天」；过期后需重新获取令牌再导入。
+- 同一个窗口里的多个标签页共享登录态：切换后其他 Miora 标签页会跟着变成新账号，这是预期行为。
+- 需要真正隔离两套会话时，仍建议用不同的 Chrome 个人资料。
 
 ## 开发与测试
 
@@ -33,10 +69,16 @@
 
 ```powershell
 npm.cmd ci
-npm.cmd test
+npm.cmd test                 # 单元测试：导入解析 / 合并 / 切换逻辑（模拟 chrome API）
 npx.cmd playwright install chromium
-npm.cmd run test:browser
-npm.cmd run build
+npm.cmd run test:browser     # 真实 Chromium 里加载扩展，跑一遍 popup 交互
+npm.cmd run build            # 打包 extension 到 dist/miora-account-companion-<version>.zip
 ```
 
-浏览器测试使用临时 Chromium 个人资料和示例邮箱，可通过 `MIORA_CHROME_EXECUTABLE` 指定本地 Chrome 路径。测试覆盖普通及无痕窗口中的账号管理、筛选后清除不可见的选择、并发保存、导入和移除失败后的重试，以及登录页跳转，不使用真实 Miora 登录。构建只打包 `extension` 下用于安装的文件，输出到 `dist`。
+对真实站点做一次端到端验证（会真的登录并清理 Cookie，请用测试账号）：
+
+```powershell
+node scripts/verify-switch.mjs .\11.txt
+```
+
+浏览器测试使用临时 Chromium 个人资料，`MIORA_SCREENSHOTS=1` 时会把截图写到 `artifacts/`。`scripts/verify-switch.mjs` 需要能访问 `https://miora.design`，并会在结束时把所有改动留在临时资料里、随后删除该资料。

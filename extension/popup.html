@@ -31,7 +31,7 @@
       <input type="search" id="search" aria-label="搜索邮箱或标签" placeholder="搜索邮箱或标签" autocomplete="off" maxlength="254">
     </label>
     <div class="account-area">
-      <ul class="accounts" id="accounts" aria-label="已导入的邮箱" hidden></ul>
+      <ul class="accounts" id="accounts" aria-label="已导入的账号" hidden></ul>
       <div class="empty" id="empty">
         <span class="empty-icon" aria-hidden="true">@</span>
         <p id="empty-title">正在读取账号…</p>
@@ -41,18 +41,25 @@
   </section>
 
   <section class="next" aria-labelledby="next-title">
-    <h2 id="next-title">通过 Miora 官方页面登录</h2>
-    <p id="selected">选中邮箱后，可一键复制并打开官网。</p>
+    <h2 id="next-title">切换账号</h2>
+    <p id="selected">选中账号后，可一键清理本站 Cookie 并切换登录。</p>
+    <p class="acct-meta" id="meta" hidden></p>
+    <p class="acct-meta" id="token" hidden></p>
     <div class="actions">
+      <button class="primary" id="switch" type="button" disabled>切换账号</button>
       <button class="secondary" id="copy" type="button" disabled>复制邮箱</button>
-      <button class="primary" id="login" type="button">打开官网登录 ↗</button>
+      <button class="secondary" id="login" type="button">打开官网登录 ↗</button>
     </div>
+    <div class="cleanup">
+      <button class="link-button" id="signout" type="button">仅清理本站 Cookie（退出登录）</button>
+    </div>
+    <p class="login-note" id="login-note">切换时会先删除 miora.design 的全部 Cookie 和本地登录状态，再写入所选账号的令牌并刷新页面。</p>
   </section>
   <p class="status" id="status" role="status"></p>
   <details class="help">
-    <summary>如何隔离多个账号？</summary>
-    <p>为每个账号新建一个 Chrome 个人资料，再分别到 Miora 登录。同一个人资料下的无痕窗口共享一次无痕会话；要开始新的无痕会话，请先关闭该资料下所有无痕窗口。</p>
-    <p>选择邮箱不会修改现有登录。此扩展只在本地保存邮箱和标签，普通与无痕窗口共享这份列表。</p>
+    <summary>如何批量导入令牌？</summary>
+    <p>每条记录形如 <code>{"provider":"miora","nickname":"a@b.com","tags":["DE"],"credential":{"access_token":"...","uid":"...","expires_at":123}}</code>，支持 JSON 数组、<code>{"accounts":[...]}</code> 或多行 JSON。</p>
+    <p>只有邮箱的条目仍然可用（复制邮箱 / 打开官网），但没有令牌就无法自动切换登录。</p>
   </details>
 </main>
 
@@ -62,9 +69,9 @@
       <h2 id="import-title">批量导入</h2>
       <button class="icon-button" id="import-close" type="button" aria-label="取消导入">×</button>
     </div>
-    <p id="import-description">支持每行一个邮箱，或包含 email / nickname 和 tags 的 JSON。单次最多 1000 条、约 52 万字符。请勿粘贴密码或登录凭证。</p>
+    <p id="import-description">支持每行一个邮箱、单个/多行令牌 JSON，或 <code>{"accounts":[...]}</code>。单次最多 1000 条、约 52 万字符。</p>
     <label class="field-label" for="import-text">邮箱或 JSON</label>
-    <textarea id="import-text" rows="6" spellcheck="false" autocomplete="off" placeholder="first@example.com&#10;second@example.com" required></textarea>
+    <textarea id="import-text" rows="7" spellcheck="false" autocomplete="off" placeholder='first@example.com&#10;{"provider":"miora","nickname":"a@b.com","credential":{"access_token":"eyJ...","uid":"752959..."}}' required></textarea>
     <p class="form-error" id="import-error" role="alert" hidden></p>
     <div class="dialog-actions">
       <button class="secondary" id="import-cancel" type="button">取消</button>
@@ -75,7 +82,7 @@
 
 <dialog id="remove-dialog" aria-labelledby="remove-title" aria-describedby="remove-description">
   <form id="remove-form">
-    <h2 id="remove-title">移除邮箱？</h2>
+    <h2 id="remove-title">移除账号？</h2>
     <p id="remove-description"></p>
     <p>这只会移除扩展里的记录，不会退出或删除 Miora 账号。</p>
     <p class="form-error" id="remove-error" role="alert" hidden></p>
