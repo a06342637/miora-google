@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.2
+
+- 修复「导入 key 后页面出现红色『登录已过期，请重新登录』」的误报（token 本身有效）。
+  站点前端每天首次加载会用 JWT 的 `iat` 判断「是否今天签发」，不是今天就走静默刷新；导入的 key 没有 refresh token，于是这条刷新立刻失败并弹出不可关闭的过期提示。
+  新增 `extension/content.mjs`：仅当 `localStorage.authToken` 的 `exp` 仍未过期时隐藏这条误报；令牌真过期时照常提示并跳登录。**不刷新、不轮换用户的 key。**
+- 顺带说明：若导入记录里带 `refresh_token`，站点会正常走自己的刷新流程（会更换 access token，属于站点行为）。
+- 验证脚本：`scripts/verify-suppress.mjs`（误报消失 + profile 200）、`scripts/verify-gate.mjs`（只有有效令牌才隐藏提示）。
+
 ## 2.0.1
 
 修复与加固（不影响已有账号数据）：

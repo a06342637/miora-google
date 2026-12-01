@@ -148,5 +148,10 @@ test('manifest: spanning incognito, cookie + scripting access limited to the mio
   assert.deepEqual(manifest.permissions.slice().sort(), ['cookies', 'scripting', 'storage', 'tabs']);
   assert.deepEqual(manifest.host_permissions, ['https://miora.design/*', 'https://*.miora.design/*']);
   assert.deepEqual(manifest.background, { service_worker: 'background.mjs', type: 'module' });
-  for (const key of ['optional_host_permissions', 'optional_permissions', 'content_scripts']) assert.equal(manifest[key], undefined);
+  assert.deepEqual(manifest.content_scripts, [{
+    matches: ['https://miora.design/*', 'https://*.miora.design/*'],
+    js: ['content.mjs'],
+    run_at: 'document_start',
+  }]);
+  for (const key of ['optional_host_permissions', 'optional_permissions']) assert.equal(manifest[key], undefined);
 });
