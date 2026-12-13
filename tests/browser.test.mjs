@@ -62,8 +62,9 @@ test('popup imports token accounts, shows badges, and keeps the list across reop
     await popup.getByRole('button', { name: '保存到本地' }).click();
     await popup.getByRole('alert').getByText(/JSON 格式无效/).waitFor();
 
+    const refreshToken = 'opaque-refresh-token-abcdef1234567890';
     await popup.getByLabel('邮箱或 JSON').fill(JSON.stringify([
-      { provider: 'miora', nickname: '[First@example.com](mailto:first@example.com)', tags: ['工作'], credential: { access_token: token, uid: '752959194138040' } },
+      { provider: 'miora', nickname: '[First@example.com](mailto:first@example.com)', tags: ['工作'], credential: { access_token: token, refresh_token: refreshToken, uid: '752959194138040' } },
       { email: 'second@example.com', tags: ['个人'] },
       { email: 'FIRST@example.com', tags: ['DE注册'] },
     ]));
@@ -72,7 +73,7 @@ test('popup imports token accounts, shows badges, and keeps the list across reop
     assert.equal(await popup.locator('#import-text').inputValue(), '');
 
     const expected = [
-      { email: 'first@example.com', tags: ['工作', 'DE注册'], credential: { accessToken: token, uid: '752959194138040', expiresAt: JSON.parse(Buffer.from(token.split('.')[1], 'base64').toString()).exp } },
+      { email: 'first@example.com', tags: ['工作', 'DE注册'], credential: { accessToken: token, refreshToken, uid: '752959194138040', expiresAt: JSON.parse(Buffer.from(token.split('.')[1], 'base64').toString()).exp } },
       { email: 'second@example.com', tags: ['个人'] },
     ];
     assert.deepEqual(await popup.evaluate(() => chrome.storage.local.get(null)), { [STORAGE_KEY]: expected });
@@ -85,6 +86,7 @@ test('popup imports token accounts, shows badges, and keeps the list across reop
     await popup.getByRole('button', { name: /first@example\.com.*工作/ }).click();
     assert.equal(await popup.locator('#selected').textContent(), 'first@example.com');
     assert.match(await popup.locator('#token').textContent(), /用户 ID 752959194138040/);
+    assert.match(await popup.locator('#token').textContent(), /含刷新令牌/);
     assert.equal(await popup.locator('#switch').isEnabled(), true);
 
     if (process.env.MIORA_SCREENSHOTS === '1') {

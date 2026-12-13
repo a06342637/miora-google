@@ -58,8 +58,8 @@
   <p class="status" id="status" role="status"></p>
   <details class="help">
     <summary>如何批量导入令牌？</summary>
-    <p>每条记录形如 <code>{"provider":"miora","nickname":"a@b.com","tags":["DE"],"credential":{"access_token":"...","uid":"...","expires_at":123}}</code>，支持 JSON 数组、<code>{"accounts":[...]}</code> 或多行 JSON。</p>
-    <p>只有邮箱的条目仍然可用（复制邮箱 / 打开官网），但没有令牌就无法自动切换登录。</p>
+    <p>兼容新旧令牌格式：<code>{"provider":"miora","nickname":"a@b.com","credential":{"access_token":"...","refresh_token":"...","uid":"...","expires_at":123}}</code>（无 <code>refresh_token</code> 的旧格式同样支持），以及 JSON 数组、<code>{"accounts":[...]}</code>、多行 JSON、浏览器导出的 Cookie 数组、<code>authToken=...</code> 字符串或纯邮箱混排。</p>
+    <p>包含 <code>refresh_token</code> 的账号在站点自动续期后会同步最新令牌回本地；只有邮箱的条目无法自动切换登录。</p>
   </details>
 </main>
 
@@ -69,7 +69,7 @@
       <h2 id="import-title">批量导入</h2>
       <button class="icon-button" id="import-close" type="button" aria-label="取消导入">×</button>
     </div>
-    <p id="import-description">支持每行一个邮箱、单个/多行令牌 JSON，或 <code>{"accounts":[...]}</code>。单次最多 1000 条、约 52 万字符。</p>
+    <p id="import-description">支持新旧令牌 JSON、浏览器 Cookie 数组、<code>authToken=...</code>、纯邮箱，或 <code>{"accounts":[...]}</code>（可混排）。单次最多 1000 条、约 200 万字符。</p>
     <label class="field-label" for="import-text">邮箱或 JSON</label>
     <textarea id="import-text" rows="7" spellcheck="false" autocomplete="off" placeholder='first@example.com&#10;{"provider":"miora","nickname":"a@b.com","credential":{"access_token":"eyJ...","uid":"752959..."}}' required></textarea>
     <p class="form-error" id="import-error" role="alert" hidden></p>

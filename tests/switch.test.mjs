@@ -5,6 +5,7 @@ const HOME = 'https://miora.design/';
 const LOCAL_KEYS = ['__user_id', '__user_traits', 'user', 'team', 'org'];
 const AUTH_KEYS = ['authToken', 'refreshToken', '__user_id', '__user_traits', 'user', 'team', 'org'];
 const SESSION_KEYS = ['miora_active_subject'];
+const INDEXED_DBS = ['miora-session-cache'];
 
 const b64url = (value) => Buffer.from(JSON.stringify(value)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const token = `${b64url({ alg: 'RS256' })}.${b64url({ sub: '752959194138040', exp: 1797319128 })}.c2lnbmF0dXJlc2lnbmF0dXJl`;
@@ -61,6 +62,7 @@ function fakeChrome(options = {}) {
       executeScript: async ({ target, args }) => {
         calls.scripts.push({ tabId: target.tabId, args });
         calls.order.push('inject');
+        if (options.failInjectTabs?.has(target.tabId)) return [{ result: { ok: false, error: 'tab unreachable' } }];
         return [{ result: { ok: true } }];
       },
     },
@@ -133,7 +135,7 @@ test('switchAccount injects first, then clears cookies, sets the cookie and load
   assert.equal(result.tabId, 5);
   assert.equal(result.loaded, true);
   assert.equal(fake.calls.scripts.length, 1);
-  assert.deepEqual(fake.calls.scripts[0].args, [credential, LOCAL_KEYS, SESSION_KEYS]);
+  assert.deepEqual(fake.calls.scripts[0].args, [credential, LOCAL_KEYS, SESSION_KEYS, INDEXED_DBS]);
   assert.equal(fake.calls.sets[0].value, token);
   assert.deepEqual(fake.calls.updates.at(-1), { tabId: 5, url: HOME, active: true });
   // A failed injection must never leave the user logged out: inject precedes the wipe.
@@ -175,8 +177,99 @@ test('signOutOfSite clears cookies and the tab session without writing a new tok
   assert.equal(result.removed, 2);
   assert.equal(result.tabId, 5);
   assert.equal(fake.calls.sets.length, 0);
-  assert.deepEqual(fake.calls.scripts[0].args, [AUTH_KEYS, SESSION_KEYS]);
+  assert.deepEqual(fake.calls.scripts[0].args, [AUTH_KEYS, SESSION_KEYS, INDEXED_DBS]);
   assert.deepEqual(fake.calls.reloads, [5]);
+});
+
+test('switchAccount ignores subdomain or discarded tabs and retries on a fresh tab if injection fails', async () => {
+  const fake = fakeChrome({
+    tabs: [
+      { id: 1, windowId: 10, url: 'https://docs.miora.design/guide', status: 'complete' },
+      { id: 2, windowId: 10, url: HOME, status: 'complete', discarded: true },
+    ],
+  });
+  const { switchAccount } = await load(fake);
+  const credWithRefresh = { ...credential, refreshToken: 'opaque-refresh-token-123456' };
+  const result = await switchAccount(10, { email: 'a@b.com', tags: [], credential: credWithRefresh });
+  assert.equal(result.tabId, 900);
+  assert.equal(fake.calls.scripts[0].args[0].refreshToken, 'opaque-refresh-token-123456');
+
+  const failing = fakeChrome({
+    tabs: [{ id: 5, windowId: 10, url: HOME, status: 'complete' }],
+    failInjectTabs: new Set([5]),
+  });
+  const { switchAccount: switchRetry } = await load(failing);
+  const retried = await switchRetry(10, { email: 'a@b.com', tags: [], credential: credWithRefresh });
+  assert.equal(retried.tabId, 900);
+  assert.equal(failing.calls.scripts.length, 2);
+});
+
+test('clearSiteCookies preserves partitionKey when removing partitioned cookies and waitForNavigationComplete waits for onUpdated', async () => {
+  const listeners = new Set();
+  const fake = fakeChrome({
+    cookies: [
+      { name: 'authToken', domain: '.miora.design', path: '/', secure: true, storeId: '0', partitionKey: { topLevelSite: 'https://miora.design' } },
+    ],
+    tabs: [{ id: 6, windowId: 10, url: HOME, status: 'complete' }],
+  });
+  fake.chrome.tabs.onUpdated = {
+    addListener: (fn) => listeners.add(fn),
+    removeListener: (fn) => listeners.delete(fn),
+  };
+  fake.chrome.tabs.reload = async (tabId) => {
+    fake.calls.reloads.push(tabId);
+    const tab = fake.tabs.find((item) => item.id === tabId);
+    if (tab) tab.status = 'loading';
+    for (const fn of [...listeners]) fn(tabId, { status: 'loading' }, { ...tab });
+    setTimeout(() => {
+      if (tab) tab.status = 'complete';
+      for (const fn of [...listeners]) fn(tabId, { status: 'complete' }, { ...tab });
+    }, 30);
+  };
+  const { switchAccount } = await load(fake);
+  const res = await switchAccount(10, { email: 'a@b.com', tags: [], credential });
+  assert.equal(res.loaded, true);
+  assert.deepEqual(fake.calls.removed[0].partitionKey, { topLevelSite: 'https://miora.design' });
+  assert.equal(listeners.size, 0, 'onUpdated listener must be cleaned up');
+});
+
+test('applyCredentialToTab writes refreshToken and __user_id before authToken when alternating new and old credentials', async () => {
+  const ops = [];
+  const storage = new Map([['refreshToken', 'stale-refresh'], ['authToken', 'old-auth'], ['user', '{}']]);
+  const origLocalDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  const origSessionDesc = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const origLocationDesc = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  const fakeLocal = {
+    setItem: (k, v) => { ops.push(`set:${k}`); storage.set(k, v); },
+    removeItem: (k) => { ops.push(`rm:${k}`); storage.delete(k); },
+    getItem: (k) => storage.get(k) ?? null,
+  };
+  const fakeSession = { removeItem: (k) => ops.push(`srm:${k}`) };
+  const fake = fakeChrome({ tabs: [{ id: 5, windowId: 10, url: HOME, status: 'complete' }] });
+  fake.chrome.scripting.executeScript = async ({ func, args }) => {
+    Object.defineProperty(globalThis, 'localStorage', { value: fakeLocal, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'sessionStorage', { value: fakeSession, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'location', { value: { pathname: '/' }, configurable: true, writable: true });
+    try {
+      return [{ result: func(...args) }];
+    } finally {
+      if (origLocalDesc) Object.defineProperty(globalThis, 'localStorage', origLocalDesc); else delete globalThis.localStorage;
+      if (origSessionDesc) Object.defineProperty(globalThis, 'sessionStorage', origSessionDesc); else delete globalThis.sessionStorage;
+      if (origLocationDesc) Object.defineProperty(globalThis, 'location', origLocationDesc); else delete globalThis.location;
+    }
+  };
+  const { switchAccount } = await load(fake);
+
+  // Switch to new credential (with refreshToken).
+  await switchAccount(10, { email: 'new@b.com', tags: [], credential: { ...credential, refreshToken: 'fresh_refresh_123456' } });
+  assert.equal(storage.get('refreshToken'), 'fresh_refresh_123456');
+  assert.ok(ops.indexOf('set:refreshToken') < ops.indexOf('set:authToken'), `expected refreshToken before authToken: ${ops}`);
+
+  // Switch to old credential (without refreshToken) — must clear old refreshToken before writing authToken.
+  ops.length = 0;
+  await switchAccount(10, { email: 'old@b.com', tags: [], credential });
+  assert.equal(storage.get('refreshToken'), undefined);
+  assert.ok(ops.indexOf('rm:refreshToken') < ops.indexOf('set:authToken'), `expected rm:refreshToken before set:authToken: ${ops}`);
 });
 
 test('isSiteUrl matches the apex and subdomains over https only', async () => {

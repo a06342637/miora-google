@@ -1,4 +1,4 @@
-import { STORAGE_KEY, credentialExpiry, filterAccounts, mergeAccounts, parseImport, storedAccounts, LOGIN_URL } from './accounts.mjs';
+import { STORAGE_KEY, credentialExpiry, filterAccounts, isEmailAddress, mergeAccounts, parseImport, storedAccounts, LOGIN_URL } from './accounts.mjs';
 import { mutateAccounts, readAccounts } from './store.mjs';
 
 const get = (id) => document.getElementById(id);
@@ -53,7 +53,11 @@ function tokenBadge(account) {
   if (!account.credential) return { text: '仅邮箱', tone: 'muted' };
   const info = credentialExpiry(account.credential);
   if (!info) return { text: '有令牌', tone: 'ok' };
-  if (info.expired) return { text: '令牌已过期', tone: 'bad' };
+  if (info.expired) {
+    return account.credential.refreshToken
+      ? { text: '可自动续期', tone: 'warn' }
+      : { text: '令牌已过期', tone: 'bad' };
+  }
   if (info.days >= 1) return { text: `令牌剩余 ${info.days} 天`, tone: 'ok' };
   return { text: `令牌剩余 ${Math.max(1, Math.floor(info.seconds / 3600))} 小时`, tone: 'warn' };
 }
@@ -63,9 +67,14 @@ function credentialLine(account) {
   const info = credentialExpiry(account.credential);
   const bits = [];
   if (account.credential.uid) bits.push(`用户 ID ${account.credential.uid}`);
+  if (account.credential.refreshToken) bits.push('含刷新令牌');
   if (info) {
     const when = new Date(info.expiresAt * 1000).toLocaleString('zh-CN', { hour12: false });
-    bits.push(info.expired ? `令牌已于 ${when} 过期` : `令牌到期 ${when}（剩余 ${info.days} 天）`);
+    if (info.expired) {
+      bits.push(account.credential.refreshToken ? `访问令牌已于 ${when} 过期（切换时尝试自动续期）` : `令牌已于 ${when} 过期`);
+    } else {
+      bits.push(`令牌到期 ${when}（剩余 ${info.days} 天）`);
+    }
   } else {
     bits.push('令牌有效期未知');
   }
@@ -131,6 +140,7 @@ function render() {
     remove.type = 'button';
     remove.dataset.email = email;
     remove.textContent = '×';
+    remove.disabled = busy;
     remove.setAttribute('aria-label', `移除 ${email}`);
     remove.addEventListener('click', () => openRemove(email));
     row.append(select, toggle, remove);
@@ -142,30 +152,38 @@ function render() {
   }
   const account = selected ? accountByEmail(selected) : null;
   get('selected').textContent = account ? account.email : '选中账号后，可一键清理本站 Cookie 并切换登录。';
-  get('meta').hidden = !account;
+  get('meta').hidden = !account || !account.tags.length;
   get('meta').textContent = account && account.tags.length ? `标签：${account.tags.join(' · ')}` : '';
   get('token').hidden = !account;
   get('token').textContent = account ? credentialLine(account) : '';
   get('switch').disabled = !account?.credential || busy;
   get('switch').textContent = account && !account.credential ? '无令牌可切换' : '切换账号';
   get('copy').disabled = !account || busy;
+  get('copy').textContent = account && !isEmailAddress(account.email) ? '复制用户 ID' : '复制邮箱';
   get('login').disabled = busy;
   get('signout').disabled = busy;
   get('import-open').disabled = !loaded || busy;
 }
 
 async function runSwitch(account) {
-  if (busy || !account?.credential) return;
-  const info = credentialExpiry(account.credential);
+  const latest = account ? (accountByEmail(account.email) ?? account) : null;
+  if (busy || !latest?.credential) return;
+  const info = credentialExpiry(latest.credential);
   busy = true;
   render();
-  status(info?.expired ? '注意：该令牌已过期，切换后可能仍需重新登录。正在清理本站 Cookie…' : `正在清理本站 Cookie 并切换到 ${account.email}…`);
+  status(
+    info?.expired
+      ? (latest.credential.refreshToken
+        ? '访问令牌已过期，将写入刷新令牌尝试自动续期，正在清理本站 Cookie…'
+        : '注意：该令牌已过期，切换后可能仍需重新登录。正在清理本站 Cookie…')
+      : `正在清理本站 Cookie 并切换到 ${latest.email}…`,
+  );
   try {
     const owner = await ownerWindow;
     if (!owner) throw new Error('无法确定当前窗口');
-    const result = await askBackground({ type: 'miora:switch', windowId: owner.id, account });
+    const result = await askBackground({ type: 'miora:switch', windowId: owner.id, account: latest });
     if (!result.ok) throw new Error(result.error);
-    status(`已清理 ${result.removed} 个 Cookie，并切换到 ${account.email}${result.loaded ? '' : '（页面加载较慢，请稍候）'}。`);
+    status(`已清理 ${result.removed} 个 Cookie，并切换到 ${latest.email}${result.loaded ? '' : '（页面加载较慢，请稍候）'}。`);
   } catch (cause) {
     status(`切换失败：${cause instanceof Error ? cause.message : '未知错误'}`, true);
   } finally {
@@ -233,7 +251,10 @@ get('import-form').addEventListener('submit', async (event) => {
     // Only projected account metadata can be restored after a failed write.
     retryInput = JSON.stringify(input);
     editor.value = '';
-    const result = await mutateAccounts((existing) => mergeAccounts(existing, input));
+    const result = await mutateAccounts((existing) => {
+      const merged = mergeAccounts(existing, input);
+      return merged.added === 0 && merged.updated === 0 ? { ...merged, skipWrite: true } : merged;
+    });
     accounts = result.accounts;
     get('search').value = '';
     get('import-dialog').close();
@@ -286,16 +307,19 @@ get('remove-form').addEventListener('submit', async (event) => {
 });
 get('copy').addEventListener('click', async () => {
   if (!selected) return;
+  const isMail = isEmailAddress(selected);
+  const value = isMail ? selected : selected.replace(/^uid:/, '');
   try {
-    await navigator.clipboard.writeText(selected);
-    status('已复制邮箱。请在 Miora 登录页粘贴。');
+    await navigator.clipboard.writeText(value);
+    status(isMail ? '已复制邮箱。请在 Miora 登录页粘贴。' : '已复制用户 ID。');
   } catch {
-    status('无法访问剪贴板，请手动选择并复制所选邮箱。', true);
+    status(isMail ? '无法访问剪贴板，请手动选择并复制所选邮箱。' : '无法访问剪贴板，请手动复制。', true);
   }
 });
 get('login').addEventListener('click', async () => {
+  if (busy) return;
   const button = get('login');
-  const email = selected;
+  const email = selected && isEmailAddress(selected) ? selected : null;
   let copied = false;
   button.disabled = true;
   status();

@@ -12,6 +12,7 @@ import {
   parseImport,
   sanitizeCredential,
   storedAccounts,
+  syncStoredCredential,
 } from '../extension/accounts.mjs';
 
 const b64url = (value) => Buffer.from(JSON.stringify(value)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -139,6 +140,192 @@ test('rejects invalid input and oversized batches or lists', () => {
   assert.throws(() => parseImport(Array(MAX_ACCOUNTS + 1).fill('a@example.com').join('\n')), /单次最多导入/);
   const batch = parseImport(Array.from({ length: MAX_ACCOUNTS }, (_, i) => `a${i}@example.com`).join('\n')).accounts;
   assert.throws(() => mergeAccounts(batch, [{ email: 'b@example.com', tags: [] }]), /账号列表最多/);
+});
+
+test('keeps refresh_token from the new miora record shape and normalizes expires_at', () => {
+  const token = fakeJwt({ sub: '757218380000001', iat: 1797066017.025, exp: 1798362017.013 });
+  const refresh = 'def50200' + 'a9B8c7D6e5F4_-'.repeat(58);
+  const data = {
+    provider: 'miora',
+    nickname: 'demo.user@example.com',
+    tags: ['SE注册', '2026-12-12'],
+    credential: { access_token: token, refresh_token: refresh, uid: '757218380000001', expires_at: 1798362017 },
+  };
+  const { accounts, skipped } = parseImport(JSON.stringify(data));
+  assert.equal(skipped, 0);
+  assert.deepEqual(accounts, [{
+    email: 'demo.user@example.com',
+    tags: ['SE注册', '2026-12-12'],
+    credential: { accessToken: token, refreshToken: refresh, uid: '757218380000001', expiresAt: 1798362017 },
+  }]);
+  // Re-importing same access token with a newly added refresh_token triggers an update.
+  const withoutRefresh = [{ email: 'demo.user@example.com', tags: ['SE注册'], credential: { accessToken: token, uid: '757218380000001', expiresAt: 1798362017 } }];
+  const merged = mergeAccounts(withoutRefresh, accounts);
+  assert.equal(merged.updated, 1);
+  assert.equal(merged.accounts[0].credential.refreshToken, refresh);
+  // Millisecond and string expires_at normalize to UNIX seconds.
+  assert.equal(sanitizeCredential({ access_token: token, expires_at: 1798362017000 }).expiresAt, 1798362017);
+  assert.equal(sanitizeCredential({ access_token: token, expires_at: '1798362017' }).expiresAt, 1798362017);
+  // filterAccounts also matches by uid.
+  assert.equal(filterAccounts(accounts, '757218380000001').length, 1);
+});
+
+test('supports mixed email + JSON imports, trailing commas, and concatenated pretty JSON', () => {
+  const token = fakeJwt({ sub: '757218380000001', exp: 1798362017 });
+  const mixed = [
+    'first@example.com',
+    JSON.stringify({ provider: 'miora', nickname: 'second@example.com', credential: { access_token: token, refresh_token: 'opaque-refresh-123456' } }),
+  ].join('\n');
+  const mixedResult = parseImport(mixed);
+  assert.equal(mixedResult.skipped, 0);
+  assert.deepEqual(mixedResult.accounts.map((a) => a.email), ['first@example.com', 'second@example.com']);
+  assert.equal(mixedResult.accounts[1].credential.refreshToken, 'opaque-refresh-123456');
+
+  const trailingCommas = [
+    JSON.stringify({ nickname: 'a@example.com' }) + ',',
+    JSON.stringify({ nickname: 'b@example.com' }) + ',',
+  ].join('\n');
+  assert.deepEqual(parseImport(trailingCommas).accounts.map((a) => a.email), ['a@example.com', 'b@example.com']);
+
+  const prettyConcat = `${JSON.stringify({ nickname: 'p1@example.com' }, null, 2)}\n${JSON.stringify({ nickname: 'p2@example.com' }, null, 2)}`;
+  assert.deepEqual(parseImport(prettyConcat).accounts.map((a) => a.email), ['p1@example.com', 'p2@example.com']);
+
+  // Plain email followed by a JSON array separated by space.
+  const emailThenArray = `first@example.com ${JSON.stringify([{ nickname: 'second@example.com' }])}`;
+  assert.deepEqual(parseImport(emailThenArray).accounts.map((a) => a.email), ['first@example.com', 'second@example.com']);
+
+  // Stray closing braces are rejected as invalid JSON rather than silently skipped.
+  assert.throws(() => parseImport('{"nickname":"a@example.com"}}'), /JSON 格式无效/);
+
+  // Malformed explicit email is never bypassed by nickname even when a credential is present.
+  assert.throws(
+    () => parseImport(JSON.stringify({ email: 'not-an-email', nickname: 'fallback@example.com', credential: { access_token: token } })),
+    /没有可导入的 Miora 账号/,
+  );
+
+  // Backfilling uid/expiresAt on an existing same-token credential counts as an update.
+  const bareToken = fakeJwt({ iss: 'https://miora.design' });
+  const before = [{ email: 'meta@example.com', tags: [], credential: { accessToken: bareToken } }];
+  const filled = mergeAccounts(before, [{ email: 'meta@example.com', tags: [], credential: { accessToken: bareToken, uid: '555', expiresAt: 1798362017 } }]);
+  assert.equal(filled.updated, 1);
+  assert.equal(filled.accounts[0].credential.uid, '555');
+});
+
+test('syncStoredCredential updates rotated tokens by uid and rejects stale or unknown tokens', () => {
+  const now = Math.floor(Date.now() / 1000);
+  const oldToken = fakeJwt({ sub: '757218380000001', iat: now - 86400, exp: now + 5 * 86400 });
+  const newToken = fakeJwt({ sub: '757218380000001', iat: now, exp: now + 15 * 86400 });
+  const staleToken = fakeJwt({ sub: '757218380000001', iat: now - 2 * 86400, exp: now + 4 * 86400 });
+  const expiredToken = fakeJwt({ sub: '757218380000001', iat: now - 20 * 86400, exp: now - 60 });
+  const otherUidToken = fakeJwt({ sub: '999999999', iat: now, exp: now + 15 * 86400 });
+
+  const initial = [{
+    email: 'demo.user@example.com',
+    tags: ['SE注册'],
+    credential: { accessToken: oldToken, refreshToken: 'refresh-old-token-1', uid: '757218380000001', expiresAt: now + 5 * 86400 },
+  }];
+
+  // Rotated token pair updates the matching account.
+  const rotated = syncStoredCredential(initial, { accessToken: newToken, refreshToken: 'refresh-new-token-2', uid: '757218380000001' });
+  assert.equal(rotated.updated, true);
+  assert.equal(rotated.email, 'demo.user@example.com');
+  assert.equal(rotated.accounts[0].credential.accessToken, newToken);
+  assert.equal(rotated.accounts[0].credential.refreshToken, 'refresh-new-token-2');
+
+  // Re-syncing identical token is a no-op.
+  assert.equal(syncStoredCredential(rotated.accounts, { accessToken: newToken, refreshToken: 'refresh-new-token-2', uid: '757218380000001' }).updated, false);
+  // Stale token from an older tab must never overwrite a newer stored token.
+  assert.equal(syncStoredCredential(rotated.accounts, { accessToken: staleToken, refreshToken: 'refresh-stale-000', uid: '757218380000001' }).updated, false);
+  // Expired token is ignored.
+  assert.equal(syncStoredCredential(rotated.accounts, { accessToken: expiredToken, refreshToken: 'refresh-expired-0', uid: '757218380000001' }).updated, false);
+  // Unknown uid is ignored (never creates unimported accounts).
+  const unknown = syncStoredCredential(rotated.accounts, { accessToken: otherUidToken, refreshToken: 'refresh-other-123', uid: '999999999' });
+  assert.equal(unknown.updated, false);
+  assert.equal(unknown.accounts.length, 1);
+});
+
+test('supports old and new records together, Bearer prefix, stringified credential, and null refresh_token', () => {
+  const now = Math.floor(Date.now() / 1000);
+  const oldJwt = fakeJwt({ sub: '1001', iat: now - 86400, exp: now + 10 * 86400 });
+  const newJwt = fakeJwt({ sub: '1002', iat: now, exp: now + 15 * 86400 });
+  const strJwt = fakeJwt({ sub: '1003', iat: now, exp: now + 15 * 86400 });
+  const refresh = 'opaque_refresh_value_1234567890';
+  const batch = [
+    JSON.stringify({ provider: 'miora', nickname: 'old@example.com', tags: ['DE注册'], credential: { access_token: oldJwt, refresh_token: null, uid: '1001', expires_at: now + 10 * 86400 } }),
+    JSON.stringify({ provider: 'miora', nickname: 'new@example.com', tags: ['SE注册'], credential: { access_token: `Bearer ${newJwt}`, refresh_token: refresh, uid: '1002', expires_at: now + 15 * 86400 } }),
+    JSON.stringify({ provider: 'miora', nickname: 'str@example.com', credential: JSON.stringify({ access_token: strJwt, refresh_token: '' }) }),
+  ].join('\n');
+
+  const { accounts, skipped } = parseImport(batch);
+  assert.equal(skipped, 0);
+  assert.equal(accounts.length, 3);
+  assert.equal(accounts[0].credential.refreshToken, undefined);
+  assert.equal(accounts[1].credential.accessToken, newJwt);
+  assert.equal(accounts[1].credential.refreshToken, refresh);
+  assert.equal(accounts[2].credential.accessToken, strJwt);
+  assert.equal(accounts[2].credential.refreshToken, undefined);
+
+  // Re-importing old format (same access_token, no refresh_token) keeps existing refreshToken.
+  const keepRefresh = mergeAccounts(accounts, [{ email: 'new@example.com', tags: [], credential: { accessToken: newJwt } }]);
+  assert.equal(keepRefresh.unchanged, 1);
+  assert.equal(keepRefresh.accounts.find((a) => a.email === 'new@example.com').credential.refreshToken, refresh);
+
+  // An expired legacy token (without refresh_token) never overwrites a valid stored token.
+  const expiredOld = fakeJwt({ sub: '1002', iat: now - 30 * 86400, exp: now - 3600 });
+  const protectedMerge = mergeAccounts(accounts, [{ email: 'new@example.com', tags: [], credential: { accessToken: expiredOld } }]);
+  assert.equal(protectedMerge.unchanged, 1);
+  assert.equal(protectedMerge.accounts.find((a) => a.email === 'new@example.com').credential.accessToken, newJwt);
+});
+
+test('supports browser cookie exports, raw cookie strings, bare JWTs, and uid fallback upgrade', () => {
+  const now = Math.floor(Date.now() / 1000);
+  const jwt1 = fakeJwt({ sub: '888001', iat: now, exp: now + 14 * 86400 });
+  const jwt2 = fakeJwt({ sub: '888002', iat: now, exp: now + 14 * 86400 });
+  const refresh = 'cookie_refresh_token_abcdef123456';
+
+  // 1. Cookie-Editor JSON array (ignores cookies for non-miora domains).
+  const cookieArray = [
+    { name: 'authToken', value: encodeURIComponent(jwt1), domain: '.miora.design', path: '/', secure: true },
+    { name: 'refreshToken', value: refresh, domain: 'miora.design', path: '/' },
+    { name: 'authToken', value: jwt2, domain: 'other-site.example', path: '/' },
+  ];
+  const fromArray = parseImport(JSON.stringify(cookieArray)).accounts;
+  assert.equal(fromArray.length, 1);
+  assert.equal(fromArray[0].email, 'uid:888001');
+  assert.equal(fromArray[0].credential.accessToken, jwt1);
+  assert.equal(fromArray[0].credential.refreshToken, refresh);
+  // Idempotent through storedAccounts re-sanitization.
+  assert.deepEqual(storedAccounts(fromArray), fromArray);
+
+  // 2. Raw cookie header string + bare JWT.
+  const rawCookie = `i18nextLng=zh-CN; authToken=${jwt2}; refreshToken=${refresh}`;
+  const fromRaw = parseImport(rawCookie).accounts;
+  assert.equal(fromRaw.length, 1);
+  assert.equal(fromRaw[0].email, 'uid:888002');
+  assert.equal(fromRaw[0].credential.refreshToken, refresh);
+
+  const fromBareJwt = parseImport(jwt1).accounts;
+  assert.equal(fromBareJwt[0].email, 'uid:888001');
+
+  // 3. Account object carrying a `cookie` string field.
+  const withCookieField = parseImport(JSON.stringify({ nickname: 'cookie.user@example.com', cookie: `authToken=${jwt1}` })).accounts;
+  assert.equal(withCookieField[0].email, 'cookie.user@example.com');
+  assert.equal(withCookieField[0].credential.accessToken, jwt1);
+
+  // 4. Upgrading a uid:<id> entry when the same uid is later imported with a real email.
+  const upgraded = mergeAccounts(fromArray, [{ email: 'real@example.com', tags: ['SE注册'], credential: { accessToken: jwt1 } }]);
+  assert.equal(upgraded.accounts.length, 1);
+  assert.equal(upgraded.updated, 1);
+  assert.equal(upgraded.accounts[0].email, 'real@example.com');
+  assert.equal(upgraded.accounts[0].credential.refreshToken, refresh);
+
+  // 5. Importing a bare cookie for an already-known uid merges into the real email entry without duplicating.
+  const jwt1New = fakeJwt({ sub: '888001', iat: now + 60, exp: now + 15 * 86400 });
+  const mergedBack = mergeAccounts(upgraded.accounts, parseImport(`authToken=${jwt1New}; refreshToken=new_refresh_token_123456`).accounts);
+  assert.equal(mergedBack.accounts.length, 1);
+  assert.equal(mergedBack.accounts[0].email, 'real@example.com');
+  assert.equal(mergedBack.accounts[0].credential.accessToken, jwt1New);
+  assert.equal(mergedBack.accounts[0].credential.refreshToken, 'new_refresh_token_123456');
 });
 
 test('manifest: spanning incognito, cookie + scripting access limited to the miora origin', () => {

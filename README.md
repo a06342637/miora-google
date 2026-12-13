@@ -21,16 +21,21 @@ first@example.com                 ← 纯邮箱（只能复制邮箱 / 打开官
 ```json
 {
   "provider": "miora",
-  "nickname": "richard.martin@mexta.top",
-  "tags": ["DE注册", "2026-11-29"],
-  "credential": { "access_token": "eyJ0eXAi....", "uid": "752959194138040", "expires_at": 1797319128 }
+  "nickname": "user@example.com",
+  "tags": ["SE注册", "2026-12-12"],
+  "credential": {
+    "access_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NSIsImV4cCI6MTc5ODM2MjAxN30.signature",
+    "refresh_token": "opaque_refresh_token_here",
+    "uid": "752959194138040",
+    "expires_at": 1798362017
+  }
 }
 ```
 
-- JSON 数组 `[{...}, {...}]`、`{"accounts":[...]}`、或多行 JSON（每行一条）同样支持。
-- `credential.access_token` 必须是 `header.payload.signature` 形式的 JWT，否则该条按「纯邮箱」导入（`跳过` 计数不会增加，但会失去切换能力）。
-- `uid` 缺省时从令牌 `sub` 读取，`expires_at` 缺省时从令牌 `exp` 读取，邮箱缺省时尝试从 `nickname` 或令牌 `email` 读取。
-- 每批最多 1000 条、2,097,152 个 UTF-16 代码单元；按邮箱去重（不区分大小写），重复导入同一令牌不计数，换新令牌算「更新」。
+- 同时兼容**旧格式**（无 `refresh_token`）与**新格式**（含 `refresh_token`），支持 JSON 数组 `[{...}, {...}]`、`{"accounts":[...]}`、多行 JSON（有无尾逗号均可）、连续多行格式化 JSON、浏览器导出的 Cookie 数组（如 Cookie-Editor，仅读取 `miora.design` 域）、原始 Cookie 字符串（`authToken=...; refreshToken=...`）、裸 JWT，以及与纯邮箱混排。
+- `credential.access_token` 必须是 `header.payload.signature` 形式的 JWT（可自动剥离 `Bearer ` 前缀），否则该条按「纯邮箱」导入；`credential.refresh_token` 可选，存在时会一并写入并在站点续期后自动同步回扩展本地存储。
+- `uid` 缺省时从令牌 `sub` 读取，`expires_at` 缺省时从令牌 `exp` 读取（支持秒/毫秒），邮箱缺省时依次尝试从 `nickname` / `account` / `mail` / `username` / 令牌 `email` 读取；若均缺省但令牌含 `uid`，将以 `uid:<id>` 形式导入（后续导入同 `uid` 邮箱记录会自动合并升级）。
+- 每批最多 1000 条、2,097,152 个 UTF-16 代码单元；按邮箱去重（不区分大小写），重复导入同一令牌不会丢失已有的 `refresh_token`，已过期的旧令牌也不会覆盖当前有效令牌。
 
 完整的安装、导入格式与切换说明见 [docs/使用说明.md](docs/使用说明.md)。
 
@@ -41,10 +46,11 @@ Miora 前端把登录态放在这些位置（扩展按同样的方式写入，�
 | 位置 | 键 | 说明 |
 | --- | --- | --- |
 | `localStorage` | `authToken` | JWT，请求时作为 `Authorization: Bearer` 发送 |
-| `localStorage` | `refreshToken` | 有则写入 |
+| `localStorage` | `refreshToken` | 有则写入；站点续期轮换后会自动同步最新令牌回扩展存储 |
 | `Cookie` | `authToken` | `secure; SameSite=Lax; path=/` |
 | `localStorage` | `user` / `team` / `org` / `__user_id` / `__user_traits` | 账号缓存，切换前清空 |
 | `sessionStorage` | `miora_active_subject` | 团队上下文，切换前清空 |
+| `IndexedDB` | `miora-session-cache` | 会话缓存，切换/退出前清空 |
 
 一次「切换账号」的顺序（在后台 service worker 里执行，弹窗被关掉也会做完）：
 

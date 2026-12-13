@@ -1,4 +1,4 @@
-import { AUTH_KEYS, HOME_URL, SESSION_KEYS, SITE_DOMAIN, credentialExpiry } from './accounts.mjs';
+import { AUTH_KEYS, HOME_URL, INDEXED_DB_NAMES, SESSION_KEYS, SITE_DOMAIN, credentialExpiry, sanitizeCredential } from './accounts.mjs';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -37,6 +37,7 @@ export async function clearSiteCookies(storeId) {
   for (const cookie of cookies) {
     const details = { url: cookieUrl(cookie), name: cookie.name };
     if (storeId !== undefined) details.storeId = storeId;
+    if (cookie.partitionKey !== undefined) details.partitionKey = cookie.partitionKey;
     try {
       const result = await chrome.cookies.remove(details);
       if (result) removed++;
@@ -66,23 +67,28 @@ export async function setAuthCookie(storeId, credential) {
 const LOCAL_KEYS_TO_CLEAR = AUTH_KEYS.filter((key) => key !== 'authToken' && key !== 'refreshToken');
 
 // Rewrites the page's own login state. Runs in the ISOLATED world, which shares
-// the page origin's localStorage/sessionStorage but not its JavaScript objects.
+// the page origin's localStorage/sessionStorage/IndexedDB but not its JS objects.
 // authToken is overwritten in place (never removed) so sibling tabs do not see a
 // removal event and bounce themselves to the login page mid-switch.
 export function applyCredentialToTab(tabId, credential) {
   return chrome.scripting.executeScript({
     target: { tabId },
     world: 'ISOLATED',
-    args: [credential, LOCAL_KEYS_TO_CLEAR, SESSION_KEYS],
-    func: (cred, localKeys, sessionKeys) => {
+    args: [credential, LOCAL_KEYS_TO_CLEAR, SESSION_KEYS, INDEXED_DB_NAMES],
+    func: (cred, localKeys, sessionKeys, dbNames) => {
       try {
         for (const key of localKeys) localStorage.removeItem(key);
         for (const key of sessionKeys) sessionStorage.removeItem(key);
-        localStorage.setItem('authToken', cred.accessToken);
+        for (const name of dbNames) {
+          try { indexedDB?.deleteDatabase(name); } catch { /* ignore */ }
+        }
+        // Write/clear companion keys BEFORE authToken so sibling tabs reacting to the
+        // authToken storage event never observe a torn (new authToken + old refreshToken) state.
         if (cred.refreshToken) localStorage.setItem('refreshToken', cred.refreshToken);
         else localStorage.removeItem('refreshToken');
         if (cred.uid) localStorage.setItem('__user_id', cred.uid);
         else localStorage.removeItem('__user_id');
+        localStorage.setItem('authToken', cred.accessToken);
         return { ok: true, path: location.pathname };
       } catch (cause) {
         return { ok: false, error: String(cause) };
@@ -95,11 +101,14 @@ export function clearSiteStateInTab(tabId) {
   return chrome.scripting.executeScript({
     target: { tabId },
     world: 'ISOLATED',
-    args: [AUTH_KEYS, SESSION_KEYS],
-    func: (authKeys, sessionKeys) => {
+    args: [AUTH_KEYS, SESSION_KEYS, INDEXED_DB_NAMES],
+    func: (authKeys, sessionKeys, dbNames) => {
       try {
         for (const key of authKeys) localStorage.removeItem(key);
         for (const key of sessionKeys) sessionStorage.removeItem(key);
+        for (const name of dbNames) {
+          try { indexedDB?.deleteDatabase(name); } catch { /* ignore */ }
+        }
         return { ok: true };
       } catch (cause) {
         return { ok: false, error: String(cause) };
@@ -118,9 +127,25 @@ export function isSiteUrl(url) {
   }
 }
 
-export async function findSiteTab(windowId) {
+// Only the apex origin (https://miora.design) owns the site's localStorage auth keys.
+export function isPrimarySiteUrl(url) {
+  if (typeof url !== 'string') return false;
+  try {
+    const { protocol, hostname } = new URL(url);
+    return protocol === 'https:' && hostname === SITE_DOMAIN;
+  } catch {
+    return false;
+  }
+}
+
+export async function findSiteTabs(windowId) {
   const tabs = await chrome.tabs.query({ windowId });
-  return tabs.find((tab) => isSiteUrl(tab.url)) ?? null;
+  return tabs.filter((tab) => isPrimarySiteUrl(tab.url) && !tab.discarded);
+}
+
+export async function findSiteTab(windowId) {
+  const matches = await findSiteTabs(windowId);
+  return matches.find((tab) => tab.active) ?? matches[0] ?? null;
 }
 
 async function waitForLoad(tabId, timeout = 25000) {
@@ -128,59 +153,136 @@ async function waitForLoad(tabId, timeout = 25000) {
   while (Date.now() < stop) {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) return false;
-    if (tab.status === 'complete' && isSiteUrl(tab.url)) return true;
+    if (tab.status === 'complete' && isPrimarySiteUrl(tab.url)) return true;
     await delay(180);
   }
   return false;
 }
 
-// Ensures a miora.design tab exists in the window and is fully loaded. It is kept
-// in the background so a toolbar popup does not close before the work is done.
-export async function ensureSiteTab(windowId) {
-  const existing = await findSiteTab(windowId);
-  if (existing) return { tab: existing, created: false };
+async function createSiteTab(windowId) {
   const tab = await chrome.tabs.create({ windowId, url: HOME_URL, active: false });
   await waitForLoad(tab.id);
-  return { tab: await chrome.tabs.get(tab.id), created: true };
+  return (await chrome.tabs.get(tab.id).catch(() => null)) ?? tab;
+}
+
+// Ensures a primary miora.design tab exists in the window and is ready for injection.
+// It is kept in the background so a toolbar popup does not close before the work is done.
+export async function ensureSiteTab(windowId) {
+  const existing = await findSiteTab(windowId);
+  if (existing) {
+    if (existing.status === 'loading') await waitForLoad(existing.id, 10000);
+    return { tab: (await chrome.tabs.get(existing.id).catch(() => null)) ?? existing, created: false };
+  }
+  return { tab: await createSiteTab(windowId), created: true };
+}
+
+function waitForNavigationComplete(tabId, action, timeout = 25000) {
+  if (!chrome.tabs?.onUpdated?.addListener) {
+    return Promise.resolve().then(action).then(() => waitForLoad(tabId, timeout));
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let sawLoading = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      try { chrome.tabs.onUpdated.removeListener(onUpdated); } catch { /* ignore */ }
+      try { chrome.tabs.onRemoved?.removeListener(onRemoved); } catch { /* ignore */ }
+    };
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(value);
+    };
+    const onUpdated = (id, changeInfo, updatedTab) => {
+      if (id !== tabId) return;
+      if (changeInfo.status === 'loading') sawLoading = true;
+      if (changeInfo.status === 'complete' && isPrimarySiteUrl(updatedTab?.url)) finish(true);
+    };
+    const onRemoved = (id) => {
+      if (id === tabId) finish(false);
+    };
+    const timer = setTimeout(async () => {
+      if (settled) return;
+      const current = await chrome.tabs.get(tabId).catch(() => null);
+      finish(Boolean(current && current.status === 'complete' && isPrimarySiteUrl(current.url)));
+    }, timeout);
+
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved?.addListener(onRemoved);
+
+    Promise.resolve().then(action).then(async () => {
+      if (settled || sawLoading) return;
+      await delay(250);
+      if (settled || sawLoading) return;
+      const current = await chrome.tabs.get(tabId).catch(() => null);
+      if (!current) finish(false);
+      else if (current.status === 'complete' && isPrimarySiteUrl(current.url)) finish(true);
+    }).catch((error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    });
+  });
 }
 
 async function loadSite(tab) {
   const current = await chrome.tabs.get(tab.id).catch(() => null);
-  if (current && current.url === HOME_URL) {
-    await chrome.tabs.reload(tab.id);
-    await chrome.tabs.update(tab.id, { active: true });
-  } else {
-    await chrome.tabs.update(tab.id, { url: HOME_URL, active: true });
-  }
-  return waitForLoad(tab.id);
+  return waitForNavigationComplete(tab.id, async () => {
+    if (current && current.url === HOME_URL) {
+      await chrome.tabs.reload(tab.id);
+      await chrome.tabs.update(tab.id, { active: true });
+    } else {
+      await chrome.tabs.update(tab.id, { url: HOME_URL, active: true });
+    }
+  });
 }
 
 // Full switch: overwrite the site's login state in the tab, wipe this session's
 // cookies for miora.design, write the new token cookie, then reload the site.
 // Injection happens first so a failure leaves the old session untouched.
 export async function switchAccount(windowId, account) {
-  if (!account?.credential?.accessToken) throw new Error('该账号没有可用的登录令牌，只能复制邮箱。');
+  const credential = sanitizeCredential(account?.credential);
+  if (!credential) throw new Error('该账号没有可用的登录令牌，只能复制邮箱。');
   const storeId = await storeIdForWindow(windowId);
-  const { tab } = await ensureSiteTab(windowId);
-  const injected = await applyCredentialToTab(tab.id, account.credential);
+  let { tab, created } = await ensureSiteTab(windowId);
+  let injected;
+  try {
+    injected = await applyCredentialToTab(tab.id, credential);
+  } catch (cause) {
+    injected = { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
+  }
+  // An existing tab may have navigated away or hit an error page; retry once on a fresh tab.
+  if (!injected.ok && !created) {
+    tab = await createSiteTab(windowId);
+    try {
+      injected = await applyCredentialToTab(tab.id, credential);
+    } catch (cause) {
+      injected = { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
+    }
+  }
   if (!injected.ok) throw new Error(`写入登录状态失败：${injected.error}`);
   const removed = await clearSiteCookies(storeId);
-  await setAuthCookie(storeId, account.credential);
+  await setAuthCookie(storeId, credential);
   const loaded = await loadSite(tab);
-  return { removed, tabId: tab.id, storeId, loaded, uid: account.credential.uid ?? null };
+  return { removed, tabId: tab.id, storeId, loaded, uid: credential.uid ?? null };
 }
 
 // Clears cookies + login state without logging a new account in.
 export async function signOutOfSite(windowId) {
   const storeId = await storeIdForWindow(windowId);
   const removed = await clearSiteCookies(storeId);
-  const existing = await findSiteTab(windowId);
-  if (!existing) return { removed, tabId: null };
-  try {
-    await clearSiteStateInTab(existing.id);
-  } catch {
-    // The tab may be mid-navigation; the cookie wipe above already logged it out.
+  const siteTabs = await findSiteTabs(windowId);
+  if (!siteTabs.length) return { removed, tabId: null };
+  const primary = siteTabs.find((tab) => tab.active) ?? siteTabs[0];
+  for (const tab of siteTabs) {
+    try {
+      await clearSiteStateInTab(tab.id);
+    } catch {
+      // The tab may be mid-navigation; the cookie wipe above already logged it out.
+    }
+    await chrome.tabs.reload(tab.id).catch(() => {});
   }
-  await chrome.tabs.reload(existing.id).catch(() => {});
-  return { removed, tabId: existing.id };
+  return { removed, tabId: primary.id };
 }
